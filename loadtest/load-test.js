@@ -11,6 +11,8 @@ export const options = {
         { duration: '30s', target: 100 },
         { duration: '30s', target: 500 },
         { duration: '30s', target: 1000 },
+        { duration: '1m', target: 2000},
+        { duration: '30s', target: 4000},
         { duration: '1m', target: 1000 },
         { duration: '30s', target: 0 },
       ],
