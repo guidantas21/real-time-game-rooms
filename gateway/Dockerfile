@@ -6,8 +6,8 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY main.go ./
-RUN CGO_ENABLED=0 GOOS=linux go build -o gateway main.go
+COPY *.go ./
+RUN CGO_ENABLED=0 GOOS=linux go build -o gateway .
 
 # --- Etapa final (imagem enxuta) ---
 FROM alpine:3.20

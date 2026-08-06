@@ -9,11 +9,16 @@ Mapeamento para o Diagrama C4 Nível 2:
 | Container C4 | Serviço no compose |
 |---|---|
 | Load Balancer | `nginx` |
-| WebSocket Gateway + Rate Limiter + Broadcast | `gateway` |
+| WebSocket Gateway | `gateway` |
 | Serviço de Sala + Event Bus consumer | `room-service` |
 | Event Bus (Pub/Sub) + Armazenamento de Estado | `redis` |
 | Observabilidade | `otel-collector`, `prometheus`, `grafana` (perfil opcional) |
 | Ferramenta de Carga | `k6` (perfil opcional) |
+
+> Rate Limiter e Broadcast (sincronização do cronômetro/desafio) são
+> contêineres separados no C4 e não fazem parte do `gateway` — o `gateway`
+> só mantém as conexões WebSocket e entrega, no socket certo, o que chega
+> pelo Event Bus.
 
 ---
 
@@ -35,14 +40,15 @@ Jogador
 
 1. Jogador conecta em `ws://nginx/ws?room=<room>&player=<player>`.
 2. O `gateway` registra a conexão no `Hub` (em memória, agrupado por sala) e
-   publica um evento `join` no canal `room:<room>:in`.
+   publica um evento `join` no canal `room:<room>:in`. Ao desconectar
+   (queda de rede ou fechamento normal), publica `leave` do mesmo jeito.
 3. O `room-service`, inscrito em `room:*:in`, consome o evento, atualiza o
    snapshot da sala e salva no Redis (TTL de 10 min).
 4. Quando um jogador envia `start_challenge`, o `room-service` agenda um
    disparo sincronizado 3s no futuro e, ao chegar a hora, publica o evento
    `challenge_start` no canal `room:<room>:out`.
-5. O `gateway`, inscrito em `room:*:out`, faz o broadcast do evento para
-   todos os clientes WebSocket conectados naquela sala.
+5. O `gateway`, inscrito em `room:*:out`, entrega o evento para todos os
+   clientes WebSocket conectados naquela sala nesta instância.
 
 ---
 
@@ -54,7 +60,13 @@ poc-realtime/
 ├── gateway/
 │   ├── Dockerfile
 │   ├── go.mod
-│   └── main.go
+│   ├── go.sum
+│   ├── main.go          # wiring, HTTP e ponto de entrada
+│   ├── config.go        # parâmetros de ambiente
+│   ├── types.go         # eventos publicados no Event Bus (join/leave)
+│   ├── hub.go            # registro em memória dos clientes, por sala
+│   ├── gateway.go        # wsHandler e a entrega dos eventos de broadcast
+│   └── *_test.go         # testes unitários (hub e config)
 ├── room-service/
 │   ├── Dockerfile
 │   ├── go.mod
@@ -72,23 +84,36 @@ poc-realtime/
 
 ## O que tem em cada arquivo
 
-### `gateway/main.go` — WebSocket Gateway
+### `gateway/` — WebSocket Gateway
 
-Concentra três responsabilidades do C4 (WebSocket Gateway, Rate Limiter e
-Broadcast) em um único binário Go:
+Implementa só o contêiner "WebSocket Gateway" do C4 (item 1.2), dividido em
+arquivos por responsabilidade (mesmo padrão de organização do
+`room-service`). Rate Limiter e Broadcast (a lógica de sincronização do
+desafio) são outros contêineres do C4, implementados por outra parte do
+time — o Gateway só entrega o que chega pelo Event Bus.
 
-- **`Hub`**: estrutura em memória (`map[room]map[*Client]bool`) protegida por
-  `sync.RWMutex`, que mantém quem está conectado em cada sala.
-- **`wsHandler`** (`/ws`): faz o upgrade da conexão HTTP para WebSocket,
-  registra o cliente no `Hub`, publica o evento de `join` e entra em loop
-  lendo mensagens do jogador.
-- **`rateLimited`**: usa `INCR` + `EXPIRE` no Redis para limitar cada
-  jogador a **20 mensagens por segundo** (`rateLimitMax` / `rateLimitWindow`).
-  Mensagens acima do limite recebem `{"error": "rate_limit_exceeded"}`.
-- **`subscribeBroadcast`**: assina `room:*:out` via `PSubscribe` e repassa
-  cada evento recebido para todos os clientes da sala correspondente.
-- Endpoints auxiliares: `/healthz` (liveness) e `/metrics` (Prometheus, via
-  `promhttp.Handler()`).
+- **`config.go`**: parâmetros configuráveis via variável de ambiente
+  (`REDIS_ADDR`, `HTTP_ADDR`), com defaults seguros para rodar localmente.
+- **`types.go`**: eventos que o próprio Gateway publica no Event Bus —
+  `join` e `leave` — contrato compartilhado com o `room-service`.
+- **`hub.go`**: `Hub`, estrutura em memória (`map[room]map[*Client]bool`)
+  protegida por `sync.RWMutex`, que mantém quem está conectado em cada sala
+  nesta instância do Gateway.
+- **`gateway.go`**:
+  - `wsHandler` (`/ws`) faz o upgrade da conexão HTTP para WebSocket,
+    registra o cliente no `Hub`, publica `join` ao conectar e `leave` ao
+    desconectar (defer), e entra em loop lendo mensagens do jogador,
+    repassando cada uma crua para o Event Bus (`room:<id>:in`).
+  - `subscribeBroadcast` assina `room:*:out` via `PSubscribe` e entrega cada
+    evento recebido para todos os clientes da sala correspondente
+    conectados a esta instância — a decisão de quando/o que publicar nesse
+    canal é de outro componente (broadcast/room-service).
+- **`main.go`**: wiring (Redis, Hub, Gateway), endpoints auxiliares
+  `/healthz` e `/metrics` (Prometheus, via `promhttp.Handler()`), e
+  encerramento gracioso (`SIGINT`/`SIGTERM` → `http.Server.Shutdown`).
+- **`*_test.go`**: testes unitários — `Hub` com uma conexão WebSocket falsa
+  (sem precisar de socket real) e `Config` com variáveis de ambiente. Rodar
+  com `go test ./...` dentro de `gateway/`.
 
 ### `room-service/main.go` — Serviço de Sala
 
@@ -231,14 +256,12 @@ docker compose down -v       # idem + remove volumes (se houver)
 - **Redis sem persistência**: `--save ""` e `--appendonly no` — adequado
   apenas ao escopo do POC; dados de sala não sobrevivem a um restart do
   Redis.
-- **Rate limit fixo**: 20 mensagens/segundo por jogador, hardcoded em
-  `gateway/main.go` (`rateLimitMax`, `rateLimitWindow`), sem configuração
-  externa via variável de ambiente.
+- **Sem rate limiting no Gateway**: o Gateway atual repassa toda mensagem do
+  jogador direto para o Event Bus, sem limite de taxa — a proteção contra
+  sobrecarga (item 4.3) é responsabilidade de outro contêiner, ainda não
+  integrado a este repositório.
 - **Grafana sem provisioning**: datasource e dashboards precisam ser
   configurados manualmente.
-- **Sem `go.sum`**: os `go.mod` fixam apenas as versões diretas; rode
-  `go mod tidy` dentro de cada serviço se precisar de builds
-  100% reprodutíveis.
 
 ---
 
