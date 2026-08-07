@@ -1,0 +1,3 @@
+.docker-task/
+.pnpm-store/
+test-results/
