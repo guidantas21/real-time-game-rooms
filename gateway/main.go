@@ -25,6 +25,7 @@ import (
 const (
 	rateLimitMax    = 20              // mensagens por jogador
 	rateLimitWindow = 1 * time.Second // janela de tempo
+	writeTimeout    = 2 * time.Second
 )
 
 var upgrader = websocket.Upgrader{
@@ -33,8 +34,28 @@ var upgrader = websocket.Upgrader{
 
 // Client representa uma conexão WebSocket ativa de um jogador em uma sala.
 type Client struct {
-	conn *websocket.Conn
-	room string
+	conn    *websocket.Conn
+	room    string
+	writeMu sync.Mutex
+}
+
+// writeMessage serializa escritas no socket. O Gorilla WebSocket permite um
+// escritor por vez; esta proteção também evita que um broadcast concorra com
+// a resposta de rate limit do mesmo jogador.
+func (c *Client) writeMessage(messageType int, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return c.conn.WriteMessage(messageType, payload)
+}
+
+func (c *Client) writeJSON(value interface{}) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return c.conn.WriteJSON(value)
 }
 
 // Hub mantém, em memória, os clientes conectados agrupados por sala,
@@ -66,10 +87,25 @@ func (h *Hub) leave(c *Client) {
 
 func (h *Hub) broadcast(room string, msg []byte) {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
+	clients := make([]*Client, 0, len(h.clients[room]))
 	for c := range h.clients[room] {
-		_ = c.conn.WriteMessage(websocket.TextMessage, msg)
+		clients = append(clients, c)
 	}
+	h.mu.RUnlock()
+
+	// Cada sala faz fan-out em paralelo: um cliente lento não atrasa a entrega
+	// aos demais participantes. A espera mantém a ordem entre broadcasts.
+	var wg sync.WaitGroup
+	for _, client := range clients {
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			if err := c.writeMessage(websocket.TextMessage, msg); err != nil {
+				log.Printf("erro ao enviar broadcast para sala %s: %v", room, err)
+			}
+		}(client)
+	}
+	wg.Wait()
 }
 
 var (
@@ -125,7 +161,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if rateLimited(playerID) {
-			_ = conn.WriteJSON(map[string]string{"error": "rate_limit_exceeded"})
+			_ = client.writeJSON(map[string]string{"error": "rate_limit_exceeded"})
 			continue
 		}
 
