@@ -1,0 +1,14 @@
+# Redis isolado só para testar este módulo de Rate Limiter.
+#
+# Uso:
+#   docker compose up -d
+#   REDIS_ADDR=localhost:6380 go run ./cmd/demo
+#   docker compose down
+
+services:
+  redis-test:
+    image: redis:7-alpine
+    container_name: ratelimiter-redis-test
+    ports:
+      - "6380:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]

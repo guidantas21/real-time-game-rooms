@@ -1,3 +1,5 @@
 .docker-task/
 .pnpm-store/
 test-results/
+/gateway/gateway
+/room-service/room-service
